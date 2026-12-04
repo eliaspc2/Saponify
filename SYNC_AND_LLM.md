@@ -49,8 +49,11 @@ um erro. A copia de seguranca usada durante importacoes permanece separada.
 
 ## LLM
 
-As Configuracoes suportam OpenAI compativel, Anthropic e Ollama nativo. O modelo
-pode ser escrito diretamente ou escolhido na lista devolvida pelo servidor.
+As Configuracoes suportam OpenAI compativel, Anthropic e Ollama nativo. Para
+OpenAI compativel, a app consulta `/models` ao abrir as Configuracoes com o
+servidor configurado e ao selecionar o atalho do Codex Router. O botao
+**Consultar modelos** repete a consulta. O modelo tambem pode ser escrito
+diretamente.
 As configuracoes OpenAI antigas sao migradas preservando o endpoint e modelo.
 Alterar o fornecedor ou URL limpa a chave do formulario para evitar enviar a
 chave anterior a outro servidor.
@@ -60,6 +63,14 @@ introduzida nas Configuracoes. Servidores OpenAI compativeis locais podem funcio
 sem chave. As chamadas partem do navegador: o servidor deve permitir a origem
 da app por CORS e estar acessivel nesse computador. O localhost de um telemovel
 nao aponta para o computador onde esta o servidor.
+
+Na geração de receitas, o limite da app é de 180 segundos para receber a
+resposta completa. O fornecedor ou o router pode aplicar o seu próprio limite.
+O pedido contém um catálogo de ingredientes, um perfil de formulação sem campos
+identificativos do cliente e, nas revisões, a fórmula e o contexto de edição.
+A resposta é validada antes de se aplicar ou guardar a receita. A calculadora
+determina os pesos de base, a quantidade de NaOH e água, a compensação do
+ácido cítrico, o superfat final, as propriedades e a cura.
 
 ## Validacao
 

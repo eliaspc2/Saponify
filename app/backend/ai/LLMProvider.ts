@@ -1,7 +1,9 @@
 import { SettingsService } from '../infrastructure/services/SettingsService';
 import { LLMClient, type LLMProviderType } from './LLMClient';
 import { GeneratedRecipeValidator } from './validators/GeneratedRecipeValidator';
-import type { ValidatedRecipe } from './schemas/GeneratedRecipeSchema';
+import type { GeneratedRecipe } from './schemas/GeneratedRecipeSchema';
+import type { RecipeRequest } from './RecipePromptBuilder';
+import { LLMError } from './LLMError';
 import {
     isLocalLLMBaseUrl,
     resolveLLMConfiguration,
@@ -44,38 +46,24 @@ export class LLMProvider {
         return client.generateJson(prompt);
     }
 
-    async generateAndValidateRecipe(prompt: object): Promise<{ validated: ValidatedRecipe; response: object }> {
-        const availableIngredients = (prompt as any)?.available_ingredients;
-        const rules = (prompt as any)?.rules;
-        if (!Array.isArray(availableIngredients)) {
-            throw new Error('Prompt inválido: available_ingredients ausente.');
-        }
+    async generateAndValidateRecipe(request: RecipeRequest): Promise<{ validated: GeneratedRecipe; response: object }> {
+        const { prompt } = request;
+        let response: object | undefined;
         try {
-            const response = await this.generateJson(prompt);
-            try {
-                const validated = GeneratedRecipeValidator.validate(response, {
-                    availableIngredients,
-                    rules
-                });
-                return { validated, response };
-            } catch (error) {
-                const err = new Error((error as Error)?.message || 'Resposta inválida da IA.');
-                (err as any).debug = {
-                    prompt,
-                    response,
-                    responseText: JSON.stringify(response, null, 2),
-                    responseLabel: 'Resposta da IA (inválida)'
-                };
-                throw err;
-            }
+            GeneratedRecipeValidator.validateRequest(request);
+            response = await this.generateJson(prompt);
+            return { validated: GeneratedRecipeValidator.validate(response, request), response };
         } catch (error) {
-            const err = new Error((error as Error)?.message || 'Erro ao gerar receita com IA.');
-            (err as any).debug = {
+            const failure = error instanceof LLMError ? error : new LLMError(
+                'api', error instanceof Error ? error.message : 'Erro ao gerar receita com IA.', error
+            );
+            failure.debug = {
                 prompt,
-                responseText: (error as Error)?.message || '',
-                responseLabel: 'Erro da IA'
+                response,
+                responseText: response ? JSON.stringify(response) : failure.message,
+                responseLabel: response ? 'Resposta da IA (inválida)' : 'Erro da IA'
             };
-            throw err;
+            throw failure;
         }
     }
 

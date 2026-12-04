@@ -1,6 +1,7 @@
 import { BasePage, BasePageState } from '../../core/BasePage';
 import { SettingsService } from '../../../backend/infrastructure/services/SettingsService';
 import type { AppSettings } from '../../../shared/settings/AppSettings';
+import { isLocalLLMBaseUrl } from '../../../shared/types/Settings';
 import { StorageKeys } from '../../../shared/constants/StorageKeys';
 import { AppConstants } from '../../../shared/constants/AppConstants';
 import { Save, RefreshCw, Upload, Download, Database, Lock, Cloud, Eye, EyeOff, Sparkles } from 'lucide-react';
@@ -37,7 +38,7 @@ interface SettingsState extends BasePageState {
     llmApiKeyTouched: boolean;
     hasStoredLlmKey: boolean;
     showLlmApiKey: boolean;
-    llmModels: string[];
+    llmModelManual: boolean;
     llmModelsLoading: boolean;
     llmModelsError: string;
     syncBusy: boolean;
@@ -53,6 +54,10 @@ const ANTHROPIC_BASE_URL = 'https://api.anthropic.com/v1';
 const OLLAMA_BASE_URL = 'http://127.0.0.1:11434';
 const CODEX_ROUTER_BASE_URL = 'http://127.0.0.1:18430/api/openai/v1';
 
+const isCodexRouter = (settings: AppSettings): boolean =>
+    settings.llmProvider === 'openai-compatible'
+    && settings.llmBaseUrl.trim().replace(/\/+$/, '') === CODEX_ROUTER_BASE_URL;
+
 const parseFiniteNumber = (value: string, fallback: number): number => {
     const parsed = Number.parseFloat(value);
     return Number.isFinite(parsed) ? parsed : fallback;
@@ -61,6 +66,7 @@ const parseFiniteNumber = (value: string, fallback: number): number => {
 export class SettingsPage extends BasePage<SettingsPageProps, SettingsState> {
     private statusTimer: number | null = null;
     private unmounted = false;
+    private modelRequestId = 0;
 
     protected getInitialState(): Partial<SettingsState> {
         const storedSettings = SettingsService.getInstance().getSettings();
@@ -73,11 +79,9 @@ export class SettingsPage extends BasePage<SettingsPageProps, SettingsState> {
         const storedSyncPassword = localStorage.getItem(SYNC_PASSWORD_KEY) || '';
         const hasStoredLlmKey = !!(storedSettings.llmApiKey || storedSettings.openaiApiKey);
         const normalizedLlmProvider = storedSettings.llmProvider || 'openai-compatible';
-        const normalizedLlmModel = storedSettings.llmModel || storedSettings.openaiModel || 'gpt-4o-mini';
+        const normalizedLlmModel = storedSettings.llmModel;
         const normalizedLlmBaseUrl = storedSettings.llmBaseUrl || storedSettings.openaiBaseUrl || DEFAULT_LLM_BASE_URL;
-        const storedLlmModels = Array.isArray(storedSettings.llmModels) && storedSettings.llmModels.length > 0
-            ? storedSettings.llmModels
-            : (Array.isArray(storedSettings.openaiModels) ? storedSettings.openaiModels : []);
+        const storedLlmModels = storedSettings.llmModels;
         return {
             settings: {
                 ...storedSettings,
@@ -110,7 +114,7 @@ export class SettingsPage extends BasePage<SettingsPageProps, SettingsState> {
             llmApiKeyTouched: false,
             hasStoredLlmKey,
             showLlmApiKey: false,
-            llmModels: storedLlmModels,
+            llmModelManual: false,
             llmModelsLoading: false,
             llmModelsError: '',
             syncBusy: false
@@ -119,6 +123,11 @@ export class SettingsPage extends BasePage<SettingsPageProps, SettingsState> {
 
     async componentDidMount() {
         this.unmounted = false;
+        const { settings } = this.state;
+        if (settings.llmProvider === 'openai-compatible'
+            && (settings.llmApiKey || isLocalLLMBaseUrl(settings.llmBaseUrl))) {
+            void this.handleRefreshModels();
+        }
         this.statusTimer = window.setInterval(() => {
             this.setState({
                 lastSyncSuccess: localStorage.getItem(SYNC_LAST_SUCCESS_KEY) || '',
@@ -143,14 +152,18 @@ export class SettingsPage extends BasePage<SettingsPageProps, SettingsState> {
 
     componentWillUnmount() {
         this.unmounted = true;
+        this.modelRequestId++;
         if (this.statusTimer !== null) window.clearInterval(this.statusTimer);
         this.props.onEditingChange?.(false);
     }
 
     componentDidUpdate() {
         const current = SettingsService.getInstance().getSettings();
-        const settingsChanged = JSON.stringify({ ...this.state.settings, lastAutoBackup: '' })
-            !== JSON.stringify({ ...current, lastAutoBackup: '' });
+        const withoutMetadata = (settings: AppSettings) => ({
+            ...settings, lastAutoBackup: '', llmModels: [], openaiModels: []
+        });
+        const settingsChanged = JSON.stringify(withoutMetadata(this.state.settings))
+            !== JSON.stringify(withoutMetadata(current));
         this.props.onEditingChange?.(this.state.syncBusy || this.state.isRestoringBackup || settingsChanged
             || this.state.llmApiKeyTouched
             || this.state.syncPassword !== (localStorage.getItem(SYNC_PASSWORD_KEY) || '')
@@ -158,6 +171,7 @@ export class SettingsPage extends BasePage<SettingsPageProps, SettingsState> {
     }
 
     private async handleRefreshModels() {
+        const requestId = ++this.modelRequestId;
         this.setState({ llmModelsLoading: true, llmModelsError: '' });
         try {
             const draft = { ...this.state.settings };
@@ -166,34 +180,23 @@ export class SettingsPage extends BasePage<SettingsPageProps, SettingsState> {
                 draft.openaiApiKey = draft.llmApiKey;
             }
             const models = await this.props.appController.getAvailableLLMModels(draft);
-            if (this.unmounted) return;
-            const currentModel = this.state.settings.llmModel || this.state.settings.openaiModel || 'gpt-4o-mini';
             const unique = Array.from(new Set(models));
-            const isLegacyCodexModel = currentModel === 'gpt-5.3-codex' || currentModel === 'codex-auto-review';
-            const selectedModel = isLegacyCodexModel && unique.includes('gpt-5.6-terra')
-                ? 'gpt-5.6-terra'
-                : currentModel;
-            if (selectedModel && !unique.includes(selectedModel)) {
-                unique.unshift(selectedModel);
-            }
-            this.setState(prev => ({
-                llmModels: unique,
+            if (requestId !== this.modelRequestId) return;
+            this.setState(prev => requestId === this.modelRequestId ? {
                 llmModelsLoading: false,
+                llmModelsError: unique.length ? '' : 'O servidor não devolveu modelos.',
                 settings: {
                     ...prev.settings,
-                    llmModel: selectedModel,
-                    openaiModel: selectedModel,
                     llmModels: unique,
                     openaiModels: unique
                 }
-            }));
+            } : null);
         } catch (error) {
-            if (this.unmounted) return;
-            this.setState({
-                llmModels: [],
+            if (requestId !== this.modelRequestId) return;
+            this.setState(() => requestId === this.modelRequestId ? {
                 llmModelsLoading: false,
                 llmModelsError: error instanceof Error ? error.message : 'Não foi possível obter modelos.'
-            });
+            } : null);
         }
     }
 
@@ -215,6 +218,7 @@ export class SettingsPage extends BasePage<SettingsPageProps, SettingsState> {
     private async handleSave() {
         await this.runSyncAction(async () => {
         const nextSettings = { ...this.state.settings };
+        const keyChanged = this.state.llmApiKeyTouched;
         if (this.state.llmApiKeyTouched) {
             nextSettings.llmApiKey = this.state.llmApiKeyDraft.trim();
             nextSettings.openaiApiKey = nextSettings.llmApiKey;
@@ -222,7 +226,7 @@ export class SettingsPage extends BasePage<SettingsPageProps, SettingsState> {
         if (!nextSettings.llmProvider) {
             nextSettings.llmProvider = 'openai-compatible';
         }
-        if (!nextSettings.llmModel) {
+        if (!nextSettings.llmModel && !isCodexRouter(nextSettings)) {
             nextSettings.llmModel = 'gpt-4o-mini';
         }
         if (!nextSettings.llmBaseUrl) {
@@ -232,6 +236,19 @@ export class SettingsPage extends BasePage<SettingsPageProps, SettingsState> {
         nextSettings.openaiModel = nextSettings.llmModel;
         nextSettings.openaiModels = nextSettings.llmModels || [];
         SettingsService.getInstance().updateSettings(nextSettings);
+        this.setState({
+            settings: SettingsService.getInstance().getSettings(),
+            deviceId: localStorage.getItem(DEVICE_ID_KEY) || this.state.deviceId,
+            llmApiKeyDraft: '',
+            llmApiKeyTouched: false,
+            hasStoredLlmKey: !!nextSettings.llmApiKey,
+            llmModelManual: false
+        }, () => {
+            if (keyChanged && !this.state.llmModelsLoading && nextSettings.llmProvider === 'openai-compatible'
+                && (nextSettings.llmApiKey || isLocalLLMBaseUrl(nextSettings.llmBaseUrl))) {
+                void this.handleRefreshModels();
+            }
+        });
         this.persistSyncSettings();
         await FirestoreSyncService.getInstance().start();
 
@@ -242,14 +259,6 @@ export class SettingsPage extends BasePage<SettingsPageProps, SettingsState> {
         }
 
         showToast('Configurações guardadas com sucesso!', 'success');
-        const refreshedSettings = SettingsService.getInstance().getSettings();
-        this.setState({
-            settings: refreshedSettings,
-            deviceId: localStorage.getItem(DEVICE_ID_KEY) || this.state.deviceId,
-            llmApiKeyDraft: '',
-            llmApiKeyTouched: false,
-            hasStoredLlmKey: !!(refreshedSettings.llmApiKey || refreshedSettings.openaiApiKey)
-        });
         });
     }
 
@@ -463,24 +472,33 @@ export class SettingsPage extends BasePage<SettingsPageProps, SettingsState> {
     }
 
     private handleUseCodexRouterLocal() {
+        this.modelRequestId++;
         this.setState(prev => {
-            const sameRouter = prev.settings.llmProvider === 'openai-compatible'
-                && prev.settings.llmBaseUrl.replace(/\/+$/, '') === CODEX_ROUTER_BASE_URL;
+            const sameRouter = isCodexRouter(prev.settings);
+            const model = sameRouter ? prev.settings.llmModel : '';
+            const models = sameRouter ? prev.settings.llmModels : [];
             return {
                 settings: {
                     ...prev.settings,
                     llmProvider: 'openai-compatible',
                     llmBaseUrl: CODEX_ROUTER_BASE_URL,
-                    llmModel: 'gpt-5.6-terra',
+                    llmModel: model,
+                    llmModels: models,
                     llmApiKey: sameRouter ? prev.settings.llmApiKey : '',
                     openaiApiKey: sameRouter ? prev.settings.openaiApiKey : '',
                     openaiBaseUrl: CODEX_ROUTER_BASE_URL,
-                    openaiModel: 'gpt-5.6-terra'
+                    openaiModel: model,
+                    openaiModels: models
                 },
                 llmApiKeyDraft: sameRouter ? prev.llmApiKeyDraft : '',
                 llmApiKeyTouched: sameRouter ? prev.llmApiKeyTouched : true,
-                hasStoredLlmKey: sameRouter ? prev.hasStoredLlmKey : false
+                hasStoredLlmKey: sameRouter ? prev.hasStoredLlmKey : false,
+                llmModelManual: false,
+                llmModelsLoading: false,
+                llmModelsError: ''
             };
+        }, () => {
+            if (isCodexRouter(this.state.settings)) void this.handleRefreshModels();
         });
     }
 
@@ -507,23 +525,19 @@ export class SettingsPage extends BasePage<SettingsPageProps, SettingsState> {
             isRestoringBackup,
             restoringBackupTimestamp
         } = this.state;
-        const { llmModels, llmModelsLoading, llmModelsError } = this.state;
+        const { llmModelsLoading, llmModelsError } = this.state;
+        const { llmModels } = settings;
         const aiConfigured = this.props.appController.hasAIConfigured();
         const apiKeyPlaceholder = this.state.hasStoredLlmKey && !this.state.llmApiKeyTouched
             ? '********'
             : (settings.llmProvider === 'ollama' ? 'Opcional' : 'Introduza a API key');
-        const isUsingLocalCodexRouter = (settings.llmBaseUrl || '').trim().replace(/\/+$/, '') === CODEX_ROUTER_BASE_URL;
+        const isUsingLocalCodexRouter = isCodexRouter(settings);
         const fallbackModels = settings.llmProvider === 'ollama'
             ? ['llama3.1', 'mistral', 'qwen2.5']
             : settings.llmProvider === 'anthropic'
                 ? ['claude-3-5-sonnet-latest', 'claude-3-5-haiku-latest']
-                : isUsingLocalCodexRouter
-            ? ['gpt-6-astra', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-5.5']
-            : ['gpt-4.1-mini', 'gpt-4.1'];
-        const persistedModels = settings.llmModels && settings.llmModels.length > 0 ? settings.llmModels : [];
-        const modelsToShow = llmModels.length > 0 ? llmModels : (persistedModels.length > 0 ? persistedModels : fallbackModels);
-        const hasRefreshedModels = llmModels.length > 0;
-        const isKnownModel = modelsToShow.includes(settings.llmModel || '');
+                : [];
+        const modelsToShow = llmModels.length > 0 ? llmModels : fallbackModels;
 
         return (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
@@ -700,6 +714,7 @@ export class SettingsPage extends BasePage<SettingsPageProps, SettingsState> {
                                                 : provider === 'ollama'
                                                     ? 'llama3.1'
                                                     : 'gpt-4o-mini';
+                                            this.modelRequestId++;
                                             this.setState(prev => ({
                                                 settings: {
                                                     ...prev.settings,
@@ -713,10 +728,11 @@ export class SettingsPage extends BasePage<SettingsPageProps, SettingsState> {
                                                     openaiModel: nextModel,
                                                     openaiModels: []
                                                 },
-                                                llmModels: [],
                                                 llmApiKeyDraft: '',
                                                 llmApiKeyTouched: true,
                                                 hasStoredLlmKey: false,
+                                                llmModelManual: false,
+                                                llmModelsLoading: false,
                                                 llmModelsError: ''
                                             }));
                                         }}
@@ -732,18 +748,27 @@ export class SettingsPage extends BasePage<SettingsPageProps, SettingsState> {
                                     <input
                                         type="url"
                                         value={settings.llmBaseUrl || DEFAULT_LLM_BASE_URL}
-                                        onChange={(e) => this.setState(prev => ({
-                                            settings: {
-                                                ...prev.settings,
-                                                llmBaseUrl: e.target.value,
-                                                openaiBaseUrl: e.target.value,
-                                                llmApiKey: '',
-                                                openaiApiKey: ''
-                                            },
-                                            llmApiKeyDraft: '',
-                                            llmApiKeyTouched: true,
-                                            hasStoredLlmKey: false
-                                        }))}
+                                        onChange={(e) => {
+                                            const baseUrl = e.target.value;
+                                            this.modelRequestId++;
+                                            this.setState(prev => ({
+                                                settings: {
+                                                    ...prev.settings,
+                                                    llmBaseUrl: baseUrl,
+                                                    openaiBaseUrl: baseUrl,
+                                                    llmApiKey: '',
+                                                    openaiApiKey: '',
+                                                    llmModels: [],
+                                                    openaiModels: []
+                                                },
+                                                llmApiKeyDraft: '',
+                                                llmApiKeyTouched: true,
+                                                hasStoredLlmKey: false,
+                                                    llmModelManual: false,
+                                                llmModelsLoading: false,
+                                                llmModelsError: ''
+                                            }));
+                                        }}
                                         placeholder={DEFAULT_LLM_BASE_URL}
                                         style={{ width: '100%', padding: '0.6rem', borderRadius: 'var(--radius-sm)', border: '1px solid #d1d5db' }}
                                     />
@@ -767,7 +792,15 @@ export class SettingsPage extends BasePage<SettingsPageProps, SettingsState> {
                                             type={this.state.showLlmApiKey ? 'text' : 'password'}
                                             value={this.state.llmApiKeyTouched ? this.state.llmApiKeyDraft : ''}
                                             onChange={(e) => {
-                                                this.setState({ llmApiKeyDraft: e.target.value, llmApiKeyTouched: true });
+                                                const apiKey = e.target.value;
+                                                this.modelRequestId++;
+                                                this.setState(prev => ({
+                                                    settings: { ...prev.settings, llmModels: [], openaiModels: [] },
+                                                    llmApiKeyDraft: apiKey,
+                                                    llmApiKeyTouched: true,
+                                                    llmModelsLoading: false,
+                                                    llmModelsError: ''
+                                                }));
                                             }}
                                             placeholder={apiKeyPlaceholder}
                                             style={{ width: '100%', padding: '0.6rem 2.5rem 0.6rem 0.6rem', borderRadius: 'var(--radius-sm)', border: '1px solid #d1d5db' }}
@@ -787,30 +820,34 @@ export class SettingsPage extends BasePage<SettingsPageProps, SettingsState> {
                                     </p>
                                 </div>
                                 <div>
-                                    <label style={{ display: 'block', marginBottom: '0.5rem', fontSize: '0.9rem', fontWeight: 500 }}>Modelo</label>
-                                    {hasRefreshedModels && isKnownModel ? (
+                                    <label htmlFor="llm-model" style={{ display: 'block', marginBottom: '0.5rem', fontSize: '0.9rem', fontWeight: 500 }}>Modelo</label>
+                                    {llmModels.length > 0 && !this.state.llmModelManual ? (
                                         <select
-                                            aria-label="Modelo"
+                                            id="llm-model"
                                             value={settings.llmModel}
-                                            onChange={(e) => this.setState(prev => ({
-                                                settings: {
-                                                    ...prev.settings,
-                                                    llmModel: e.target.value,
-                                                    openaiModel: e.target.value
-                                                }
-                                            }))}
+                                            onChange={(e) => {
+                                                const model = e.target.value;
+                                                this.setState(prev => ({
+                                                    settings: { ...prev.settings, llmModel: model, openaiModel: model }
+                                                }));
+                                            }}
                                             style={{ width: '100%', padding: '0.6rem', borderRadius: 'var(--radius-sm)', border: '1px solid #d1d5db' }}
                                         >
+                                            {!settings.llmModel && <option value="" disabled>Escolher modelo</option>}
+                                            {settings.llmModel && !llmModels.includes(settings.llmModel) && (
+                                                <option value={settings.llmModel}>{settings.llmModel} (personalizado)</option>
+                                            )}
                                             {modelsToShow.map((model) => (
                                                 <option key={model} value={model}>{model}</option>
                                             ))}
-                                            <option value="">Outro modelo...</option>
                                         </select>
                                     ) : (
                                         <input
+                                            id="llm-model"
                                             list="llm-model-options"
                                             value={settings.llmModel || ''}
                                             onChange={(e) => this.setState(prev => ({
+                                                llmModelManual: true,
                                                 settings: {
                                                     ...prev.settings,
                                                     llmModel: e.target.value,
@@ -826,6 +863,15 @@ export class SettingsPage extends BasePage<SettingsPageProps, SettingsState> {
                                         ))}
                                     </datalist>
                                     <div style={{ display: 'flex', gap: '0.75rem', marginTop: '0.5rem' }}>
+                                        {llmModels.length > 0 && (
+                                            <button
+                                                type="button"
+                                                className="btn btn-secondary btn-sm"
+                                                onClick={() => this.setState(prev => ({ llmModelManual: !prev.llmModelManual }))}
+                                            >
+                                                {this.state.llmModelManual ? 'Escolher da lista' : 'Outro modelo…'}
+                                            </button>
+                                        )}
                                         <button
                                             className="btn btn-secondary btn-sm"
                                             onClick={() => this.handleRefreshModels()}
@@ -835,7 +881,10 @@ export class SettingsPage extends BasePage<SettingsPageProps, SettingsState> {
                                         </button>
                                     </div>
                                     {llmModelsError && (
-                                        <p style={{ fontSize: '0.75rem', color: '#B91C1C', marginTop: '0.4rem' }}>{llmModelsError}</p>
+                                        <p role="status" style={{ fontSize: '0.75rem', color: '#B91C1C', marginTop: '0.4rem' }}>
+                                            {llmModelsError}
+                                            {llmModels.length > 0 && ' A mostrar a última lista guardada ou consultada.'}
+                                        </p>
                                     )}
                                 </div>
                             </div>
