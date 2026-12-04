@@ -60,6 +60,7 @@ async function run() {
     });
     assert.deepEqual(await localClient.listModels(), ['local-model']);
     assert.equal(requests[0].url, 'http://127.0.0.1:1234/v1/models');
+    assert.equal(requests[0].init.cache, 'no-store');
     assert.equal('Authorization' in requests[0].init.headers, false);
 
     const storedSettings = {
@@ -95,8 +96,54 @@ async function run() {
     });
     await assert.rejects(
         () => localClient.generateJson({ request: 'test' }),
-        /JSON de resposta malformado/
+        { kind: 'invalid_json', message: /JSON de resposta malformado/ }
     );
+
+    const prompt = { request: 'teste', available_ingredients: [{ id: 'azeite' }] };
+    const answer = { recipeName: 'Sabonete Suavizante' };
+    const paths = {
+        'openai-compatible': ['/chat/completions', { choices: [{ message: { content: JSON.stringify(answer) } }] }],
+        anthropic: ['/messages', { content: [{ type: 'text', text: JSON.stringify(answer) }] }],
+        ollama: ['/api/chat', { message: { content: JSON.stringify(answer) } }]
+    };
+    for (const [providerName, [endpoint, body]] of Object.entries(paths)) {
+        global.fetch = async (url, init) => {
+            assert.ok(url.endsWith(endpoint));
+            const request = JSON.parse(init.body);
+            assert.equal(init.body, JSON.stringify(request));
+            assert.ok(request.messages.at(-1).content.endsWith(JSON.stringify(prompt)));
+            return { ok: true, json: async () => body };
+        };
+        const client = new LLMClient({ provider: providerName, apiKey: 'test', model: 'test' });
+        assert.deepEqual(await client.generateJson(prompt), answer);
+
+        const setTimeout = global.setTimeout;
+        try {
+            let expire;
+            global.setTimeout = (callback, timeout) => {
+                assert.equal(timeout, 180_000);
+                expire = callback;
+                return setTimeout(() => {}, 180_000);
+            };
+            global.fetch = async (_url, { signal }) => ({
+                ok: true,
+                json: () => new Promise((_resolve, reject) => {
+                    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+                    setImmediate(expire);
+                })
+            });
+            await assert.rejects(() => client.generateJson(prompt), { kind: 'timeout', message: /180 segundos/ });
+        } finally {
+            global.setTimeout = setTimeout;
+        }
+    }
+
+    global.fetch = async () => ({ ok: false, status: 429, json: async () => ({ error: { message: 'Limite de pedidos' } }) });
+    await assert.rejects(() => localClient.generateJson(prompt), { kind: 'api', message: /HTTP 429.*Limite de pedidos/ });
+    global.fetch = async () => ({ ok: false, status: 504, json: async () => ({}) });
+    await assert.rejects(() => localClient.generateJson(prompt), { kind: 'timeout', message: /HTTP 504/ });
+    global.fetch = async () => ({ ok: true, json: async () => ({ data: [] }) });
+    assert.deepEqual(await localClient.listModels(), []);
 
     console.log('llm-client: ok');
 }

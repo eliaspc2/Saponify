@@ -401,7 +401,7 @@ export class ClientDetailsPage extends BasePage<ClientDetailsProps, ClientDetail
         if (!client) return;
 
         const questionnaire = this.getLatestQuestionnaire();
-        if (!this.isQuestionnaireComplete(questionnaire)) {
+        if (!questionnaire || !this.isQuestionnaireComplete(questionnaire)) {
             this.setState({
                 aiError: 'Formulário incompleto.',
                 aiDebugPrompt: '',
@@ -425,7 +425,7 @@ export class ClientDetailsPage extends BasePage<ClientDetailsProps, ClientDetail
         try {
             const recipe = await this.props.appController.generateRecipeFromAI({
                 clientId: client.id,
-                questionnaire: questionnaire as object,
+                questionnaire,
                 feedback: feedback?.trim(),
                 replaceRecipeId
             });
@@ -438,18 +438,15 @@ export class ClientDetailsPage extends BasePage<ClientDetailsProps, ClientDetail
             this.loadData();
         } catch (error) {
             const err = error as any;
-            const message = err?.message || '';
-            const safeMessage = message.toLowerCase().includes('configurada')
-                ? 'A IA não está configurada.'
-                : 'Erro ao gerar a receita. Tenta novamente.';
-            const debugPrompt = err?.debug?.prompt ? JSON.stringify(err.debug.prompt, null, 2) : '';
+            const message = err?.message || 'Erro ao gerar a receita. Tenta novamente.';
+            const debugPrompt = err?.debug?.prompt ? JSON.stringify(err.debug.prompt) : '';
             const debugResponse = err?.debug?.responseText
                 ? String(err.debug.responseText)
                 : (err?.debug?.response ? JSON.stringify(err.debug.response, null, 2) : '');
             const debugResponseLabel = err?.debug?.responseLabel || (debugResponse ? 'Resposta da IA' : 'Detalhes');
             this.setState({
                 isGeneratingAIRecipe: false,
-                aiError: safeMessage,
+                aiError: message,
                 aiDebugPrompt: debugPrompt,
                 aiDebugResponse: debugResponse,
                 aiDebugResponseLabel: debugResponseLabel,

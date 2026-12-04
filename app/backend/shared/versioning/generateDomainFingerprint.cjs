@@ -16,8 +16,8 @@ const getGitRevision = () => {
 };
 
 const inputFiles = [
-    'app/backend/ai/rules/soap_recipe_core_norms.json',
-    'app/backend/ai/rules/soap_recipe_norms.json',
+    'app/backend/ai/RecipePromptBuilder.ts',
+    'app/backend/ai/rules/SoapRecipeRules.ts',
     'app/backend/ai/schemas/GeneratedRecipeSchema.ts',
     'app/backend/ai/validators/GeneratedRecipeValidator.ts',
     'app/backend/domain/calculator/CalculatorEngine.ts',

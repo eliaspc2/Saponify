@@ -1,3 +1,4 @@
+import { LLMError } from './LLMError';
 import type { LLMProviderType } from '../../shared/types/Settings';
 
 export type { LLMProviderType } from '../../shared/types/Settings';
@@ -12,7 +13,7 @@ export type LLMClientOptions = {
 const DEFAULT_OPENAI_BASE_URL = 'https://api.openai.com/v1';
 const DEFAULT_ANTHROPIC_BASE_URL = 'https://api.anthropic.com/v1';
 const DEFAULT_OLLAMA_BASE_URL = 'http://127.0.0.1:11434';
-const REQUEST_TIMEOUT_MS = 30_000;
+const REQUEST_TIMEOUT_MS = 180_000;
 
 const BASE_URL_DEFAULTS: Record<LLMProviderType, string> = {
     'openai-compatible': DEFAULT_OPENAI_BASE_URL,
@@ -63,16 +64,16 @@ const normalizeBaseUrl = (provider: LLMProviderType, value?: string): string => 
 };
 
 const parseJsonObject = (content: string, source: string): object => {
-    const trimmed = content.trim();
+    let parsed: unknown;
     try {
-        const parsed = JSON.parse(trimmed);
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-            throw new Error(`Resposta inválida de ${source}: JSON não é object.`);
-        }
-        return parsed;
-    } catch {
-        throw new Error(`Resposta inválida de ${source}: JSON inválido.`);
+        parsed = JSON.parse(content);
+    } catch (cause) {
+        throw new LLMError('invalid_json', `Resposta inválida de ${source}: JSON inválido.`, cause);
     }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new LLMError('invalid_json', `Resposta inválida de ${source}: esperava-se um objeto JSON.`);
+    }
+    return parsed;
 };
 
 const readErrorMessage = async (response: Response, fallback: string): Promise<string> => {
@@ -90,8 +91,9 @@ const readErrorMessage = async (response: Response, fallback: string): Promise<s
 const readJsonResponse = async (response: Response, source: string): Promise<any> => {
     try {
         return await response.json();
-    } catch {
-        throw new Error(`Resposta inválida de ${source}: JSON de resposta malformado.`);
+    } catch (cause) {
+        if (cause instanceof TypeError) throw cause;
+        throw new LLMError('invalid_json', `Resposta inválida de ${source}: JSON de resposta malformado.`, cause);
     }
 };
 
@@ -103,17 +105,29 @@ const isDirectAnthropicApi = (baseUrl: string): boolean => {
     }
 };
 
-const fetchWithTimeout = async (url: string, init: RequestInit, source: string): Promise<Response> => {
+const requestJson = async (url: string, init: RequestInit, source: string): Promise<any> => {
     const controller = new AbortController();
     const timer = globalThis.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 
     try {
-        return await fetch(url, { ...init, signal: controller.signal });
+        const response = await fetch(url, { ...init, signal: controller.signal });
+        if (!response.ok) {
+            const status = response.status;
+            const detail = await readErrorMessage(response, response.statusText);
+            if ([408, 504, 524].includes(status)) {
+                throw new LLMError('timeout', `O servidor ${source} excedeu o seu limite de tempo (HTTP ${status}).`);
+            }
+            throw new LLMError('api', `Erro da API de ${source} (HTTP ${status})${detail ? `: ${detail}` : '.'}`);
+        }
+        const data = await readJsonResponse(response, source);
+        controller.signal.throwIfAborted();
+        return data;
     } catch (error) {
         if (controller.signal.aborted) {
-            throw new Error(`Pedido a ${source} excedeu o limite de ${REQUEST_TIMEOUT_MS / 1000} segundos.`);
+            throw new LLMError('timeout', `Pedido a ${source} excedeu o limite de ${REQUEST_TIMEOUT_MS / 1000} segundos.`, error);
         }
-        throw error;
+        if (error instanceof LLMError) throw error;
+        throw new LLMError('api', `Não foi possível contactar ${source}. Verifique o URL, a ligação e as permissões CORS do servidor.`, error);
     } finally {
         globalThis.clearTimeout(timer);
     }
@@ -160,7 +174,7 @@ export class LLMClient {
     }
 
     private async generateJsonOpenAICompatible(prompt: object): Promise<object> {
-        const response = await fetchWithTimeout(`${this.baseUrl}/chat/completions`, {
+        const data = await requestJson(`${this.baseUrl}/chat/completions`, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
@@ -176,14 +190,9 @@ export class LLMClient {
             })
         }, 'LLM OpenAI compatível');
 
-        if (!response.ok) {
-            throw new Error(await readErrorMessage(response, 'Erro ao comunicar com LLM OpenAI compatível.'));
-        }
-
-        const data = await readJsonResponse(response, 'LLM OpenAI compatível');
         const content = data?.choices?.[0]?.message?.content;
         if (typeof content !== 'string') {
-            throw new Error('Resposta inválida de LLM OpenAI compatível: conteúdo ausente.');
+            throw new LLMError('invalid_json', 'Resposta inválida de LLM OpenAI compatível: conteúdo ausente.');
         }
         return parseJsonObject(content, 'LLM OpenAI compatível');
     }
@@ -193,7 +202,7 @@ export class LLMClient {
             throw new Error('API key Anthropic não configurada.');
         }
 
-        const response = await fetchWithTimeout(`${this.baseUrl}/messages`, {
+        const data = await requestJson(`${this.baseUrl}/messages`, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
@@ -213,11 +222,6 @@ export class LLMClient {
             })
         }, 'Anthropic');
 
-        if (!response.ok) {
-            throw new Error(await readErrorMessage(response, 'Erro ao comunicar com Anthropic.'));
-        }
-
-        const data = await readJsonResponse(response, 'Anthropic');
         const content = Array.isArray(data?.content)
             ? data.content
                 .filter((part: any) => part?.type === 'text' && typeof part?.text === 'string')
@@ -225,13 +229,13 @@ export class LLMClient {
                 .join('')
             : '';
         if (!content) {
-            throw new Error('Resposta inválida de Anthropic: conteúdo ausente.');
+            throw new LLMError('invalid_json', 'Resposta inválida de Anthropic: conteúdo ausente.');
         }
         return parseJsonObject(content, 'Anthropic');
     }
 
     private async generateJsonOllama(prompt: object): Promise<object> {
-        const response = await fetchWithTimeout(`${this.baseUrl}/api/chat`, {
+        const data = await requestJson(`${this.baseUrl}/api/chat`, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
@@ -245,31 +249,24 @@ export class LLMClient {
             })
         }, 'Ollama');
 
-        if (!response.ok) {
-            throw new Error(await readErrorMessage(response, 'Erro ao comunicar com Ollama.'));
-        }
-
-        const data = await readJsonResponse(response, 'Ollama');
         const content = data?.message?.content;
         if (typeof content !== 'string') {
-            throw new Error('Resposta inválida de Ollama: conteúdo ausente.');
+            throw new LLMError('invalid_json', 'Resposta inválida de Ollama: conteúdo ausente.');
         }
         return parseJsonObject(content, 'Ollama');
     }
 
     private async listOpenAICompatibleModels(): Promise<string[]> {
-        const response = await fetchWithTimeout(`${this.baseUrl}/models`, {
+        const data = await requestJson(`${this.baseUrl}/models`, {
             method: 'GET',
+            cache: 'no-store',
             headers: this.apiKey ? { Authorization: `Bearer ${this.apiKey}` } : {}
         }, 'LLM OpenAI compatível');
 
-        if (!response.ok) {
-            throw new Error(await readErrorMessage(response, 'Erro ao obter modelos do LLM OpenAI compatível.'));
+        if (!Array.isArray(data?.data)) {
+            throw new LLMError('invalid_json', 'O servidor OpenAI compatível devolveu um catálogo de modelos inválido.');
         }
-
-        const data = await readJsonResponse(response, 'LLM OpenAI compatível');
-        const models = Array.isArray(data?.data) ? data.data : [];
-        return this.requireModelIds(models.map((item: any) => item?.id));
+        return data.data.length ? this.requireModelIds(data.data.map((item: any) => item?.id)) : [];
     }
 
     private async listAnthropicModels(): Promise<string[]> {
@@ -277,7 +274,7 @@ export class LLMClient {
             throw new Error('API key Anthropic não configurada.');
         }
 
-        const response = await fetchWithTimeout(`${this.baseUrl}/models`, {
+        const data = await requestJson(`${this.baseUrl}/models`, {
             method: 'GET',
             headers: {
                 'x-api-key': this.apiKey,
@@ -288,26 +285,16 @@ export class LLMClient {
             }
         }, 'Anthropic');
 
-        if (!response.ok) {
-            throw new Error(await readErrorMessage(response, 'Erro ao obter modelos da Anthropic.'));
-        }
-
-        const data = await readJsonResponse(response, 'Anthropic');
         const models = Array.isArray(data?.data) ? data.data : [];
         return this.requireModelIds(models.map((item: any) => item?.id));
     }
 
     private async listOllamaModels(): Promise<string[]> {
-        const response = await fetchWithTimeout(`${this.baseUrl}/api/tags`, {
+        const data = await requestJson(`${this.baseUrl}/api/tags`, {
             method: 'GET',
             headers: this.apiKey ? { Authorization: `Bearer ${this.apiKey}` } : {}
         }, 'Ollama');
 
-        if (!response.ok) {
-            throw new Error(await readErrorMessage(response, 'Erro ao obter modelos do Ollama.'));
-        }
-
-        const data = await readJsonResponse(response, 'Ollama');
         const models = Array.isArray(data?.models) ? data.models : [];
         return this.requireModelIds(models.map((item: any) => item?.name));
     }

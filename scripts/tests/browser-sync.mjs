@@ -17,6 +17,8 @@ try {
             .map(entry => entry.name).find(url => new URL(url).pathname === path) || path;
         const { BackupService } = await import(loadedModule('/app/backend/application/backup/BackupService.ts'));
         const { FirestoreSyncService } = await import(loadedModule('/app/orchestrator/services/FirestoreSyncService.ts'));
+        const { IngredientService } = await import(loadedModule('/app/backend/infrastructure/services/IngredientService.ts'));
+        await IngredientService.getInstance().loadInitialData();
         // Isolated browser context: exercise local reception without production credentials or writes.
         const service = FirestoreSyncService.getInstance();
         service.auth = { currentUser: { uid: 'test-sync-user' } };
@@ -71,6 +73,7 @@ try {
     }));
     await page.getByRole('button', { name: 'Consultar modelos' }).click();
     await page.locator('#llm-model-options option[value="modelo-local-teste"]').waitFor({ state: 'attached' });
+    await page.getByRole('button', { name: 'Escolher da lista' }).click();
     await page.getByLabel('Modelo').selectOption('modelo-local-teste');
     assert.equal(await page.getByLabel('Modelo').inputValue(), 'modelo-local-teste');
     await page.getByRole('button', { name: /Guardar/ }).first().click();
@@ -78,12 +81,84 @@ try {
     await stage('Recebido apos guardar configuracoes');
     await page.waitForFunction(() => localStorage.getItem('saponify_sync_pending_import') === null);
     assert.equal(await page.getByLabel('Modelo').inputValue(), 'modelo-local-teste');
+
+    const routerModels = 'http://127.0.0.1:18430/api/openai/v1/models';
+    const initialRequest = page.waitForRequest(routerModels);
+    let finishInitialResponse;
+    await page.route(routerModels, route => new Promise(resolve => {
+        finishInitialResponse = () => resolve(route.fulfill({ json: { data: [{ id: 'modelo-antigo' }] } }));
+    }), { times: 1 });
+    await page.getByRole('button', { name: 'Usar Codex Router local' }).click();
+    await initialRequest;
+    await page.locator('input[type="url"]').fill('http://127.0.0.1:9999/v1');
+    await page.route('http://127.0.0.1:9999/v1/models', route =>
+        route.fulfill({ json: { data: [{ id: 'modelo-do-novo-endereco' }] } }));
+    await page.getByRole('button', { name: 'Consultar modelos' }).click();
+    await page.locator('#llm-model-options option[value="modelo-do-novo-endereco"]').waitFor({ state: 'attached' });
+    const lateResponse = page.waitForResponse(routerModels);
+    await finishInitialResponse();
+    await lateResponse;
+    assert.deepEqual(await page.locator('#llm-model-options option').evaluateAll(options => options.map(option => option.value)),
+        ['modelo-do-novo-endereco']);
+
+    let models = ['modelo-atual', 'modelo-alternativo'];
+    await page.route(routerModels, route => route.fulfill({ json: { data: models.map(id => ({ id })) } }));
+    await page.getByRole('button', { name: 'Usar Codex Router local' }).click();
+    await page.locator('select#llm-model').selectOption('modelo-atual');
+    await page.getByRole('button', { name: 'Outro modelo…' }).click();
+    await page.getByLabel('Modelo').fill('modelo-manual-exemplo');
+    await page.getByRole('button', { name: 'Escolher da lista' }).click();
+    assert.equal(await page.getByLabel('Modelo').inputValue(), 'modelo-manual-exemplo');
+    assert.match(await page.getByLabel('Modelo').locator('option:checked').innerText(), /personalizado/);
+    models = ['modelo-alternativo'];
+    await page.getByRole('button', { name: 'Consultar modelos' }).click();
+    await page.locator('#llm-model-options option[value="modelo-atual"]').waitFor({ state: 'detached' });
+    assert.equal(await page.getByLabel('Modelo').inputValue(), 'modelo-manual-exemplo');
+
+    models = [];
+    await page.getByRole('button', { name: 'Consultar modelos' }).click();
+    await page.getByText('O servidor não devolveu modelos.').waitFor();
+    assert.equal(await page.getByLabel('Modelo').inputValue(), 'modelo-manual-exemplo');
+    models = ['modelo-atual'];
+    await page.getByRole('button', { name: 'Consultar modelos' }).click();
+    await page.locator('select#llm-model').selectOption('modelo-atual');
+    await page.getByRole('button', { name: /Guardar/ }).first().click();
+    await page.waitForFunction(() => JSON.parse(localStorage.getItem('saponify_settings') || '{}').llmModel === 'modelo-atual');
+
+    let generationPrompt;
+    await page.route('http://127.0.0.1:18430/api/openai/v1/chat/completions', async route => {
+        const headers = {
+            'access-control-allow-origin': '*',
+            'access-control-allow-methods': 'POST, OPTIONS',
+            'access-control-allow-headers': 'content-type, authorization'
+        };
+        if (route.request().method() === 'OPTIONS') {
+            await route.fulfill({ status: 204, headers });
+            return;
+        }
+        const prompt = JSON.parse(route.request().postDataJSON().messages.at(-1).content);
+        generationPrompt = prompt;
+        const recipe = { ...prompt.example, assistant_message: 'Fórmula de teste validada.' };
+        await route.fulfill({ headers, json: { choices: [{ message: { content: JSON.stringify(recipe) } }] } });
+    });
+    await page.getByText('Calculadora', { exact: true }).first().click();
+    await page.getByText('Assistente IA (sem questionário)', { exact: true }).click();
+    await page.getByPlaceholder(/Ex\.: cria um sabonete calmante/).fill('Suavidade e espuma cremosa');
+    await page.getByRole('button', { name: 'Enviar para IA' }).click();
+    const outcome = await Promise.race([
+        page.getByText('Fórmula atualizada pela IA.', { exact: true }).waitFor().then(() => ''),
+        page.locator('.calculator-ai-error').textContent()
+    ]);
+    assert.equal(outcome, '', 'the calculator should accept the mocked provider response');
+    assert.ok(generationPrompt.available_ingredients.length > 10);
+    assert.match(generationPrompt.user_feedback, /Suavidade/);
+    await page.getByText('Fórmula de teste validada.', { exact: true }).waitFor();
     await page.screenshot({ path: '/tmp/saponify-sync-desktop.png', fullPage: true });
     await page.setViewportSize({ width: 390, height: 844 });
     await page.waitForTimeout(350);
     await page.screenshot({ path: '/tmp/saponify-sync-mobile.png', fullPage: true });
     assert.deepEqual(errors, []);
-    console.log('Browser sync: live reception, deferred editor import, draft preservation and no page errors passed.');
+    console.log('Browser: sync, draft preservation, dynamic model catalogs and AI recipe generation passed.');
 } finally {
     await browser.close();
 }

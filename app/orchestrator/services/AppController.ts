@@ -8,20 +8,21 @@ import type { CalculatorInput, CalculatorResult, ScaleRecipeByPhase1TotalInput }
 import { StorageKeys } from '../../shared/constants/StorageKeys';
 import { AppConstants } from '../../shared/constants/AppConstants';
 import { LLMProvider } from '../../backend/ai/LLMProvider';
-import { RecipePromptBuilder } from '../../backend/ai/RecipePromptBuilder';
-import type { ValidatedRecipe, GeneratedRecipeIngredient } from '../../backend/ai/schemas/GeneratedRecipeSchema';
+import { RecipePromptBuilder, type RecipeRequest } from '../../backend/ai/RecipePromptBuilder';
+import { GeneratedRecipeValidator } from '../../backend/ai/validators/GeneratedRecipeValidator';
+import { LLMError } from '../../backend/ai/LLMError';
+import { isAdditiveMenu, SOAP_LIMITS } from '../../backend/ai/rules/SoapRecipeRules';
+import type { GeneratedRecipe } from '../../backend/ai/schemas/GeneratedRecipeSchema';
 import { IngredientService } from '../../backend/infrastructure/services/IngredientService';
 import { RecipeService } from '../../backend/infrastructure/services/RecipeService';
 import { ClientService } from '../../backend/infrastructure/services/ClientService';
 import { IdService } from '../../backend/shared/ids/IdService';
-import { QuestionnaireService } from '../../backend/infrastructure/services/QuestionnaireService';
 import { getVersionInfo } from '../../backend/shared/versioning/VersionService';
 import { AnalyticsUseCase } from '../../backend/application/analytics/AnalyticsUseCase';
 import type { ProductionStats } from '../../backend/domain/analytics/productionAnalytics';
 import type { ClientConsumptionStats } from '../../backend/domain/analytics/clientConsumptionAnalytics';
 import type { ClientConsumptionAlertResult } from '../../backend/domain/analytics/clientConsumptionAlert';
-import type { Ingredient } from '../../shared/types/Ingredient';
-import type { Recipe, RecipeIngredient, RecipeIngredientRole } from '../../shared/types/Recipe';
+import type { Recipe, RecipeIngredient } from '../../shared/types/Recipe';
 import type { Questionnaire } from '../../shared/types/Questionnaire';
 import type { AppSettings } from '../../shared/settings/AppSettings';
 
@@ -46,7 +47,6 @@ export class AppController {
     private pendingBackupTimer: number | null = null;
     private calculatorUseCase: CalculatorUseCase;
     private llmProvider: LLMProvider;
-    private lastExamplePairKeys: string[] = [];
     private analyticsUseCase: AnalyticsUseCase;
     private applyingRemote = false;
     private disposed = false;
@@ -160,380 +160,81 @@ export class AppController {
         return this.llmProvider.listModels(settings);
     }
 
-    // Contract: generate a recipe via AI and persist it, without exposing IA to UI.
-    public async generateRecipeFromAI(params: { clientId: string; questionnaire: object; feedback?: string; replaceRecipeId?: string; }): Promise<Recipe> {
+    public async generateRecipeFromAI(params: {
+        clientId: string;
+        questionnaire: Partial<Questionnaire>;
+        feedback?: string;
+        replaceRecipeId?: string;
+    }): Promise<Recipe> {
         const { clientId, questionnaire, feedback, replaceRecipeId } = params;
-        if (!clientId || typeof clientId !== 'string') {
-            throw new Error('Cliente inválido.');
-        }
-        if (!this.llmProvider.isConfigured()) {
-            throw new Error('IA não configurada.');
-        }
-
         const client = ClientService.getInstance().getById(clientId);
-        if (!client) {
-            throw new Error('Cliente não encontrado.');
-        }
+        if (!client) throw new Error('Cliente não encontrado.');
+        const existingRecipe = replaceRecipeId ? RecipeService.getInstance().getById(replaceRecipeId) ?? null : null;
+        if (existingRecipe && existingRecipe.clientId !== clientId) throw new Error('Receita indisponível para este cliente.');
 
-        const ingredients = IngredientService.getInstance().getAll();
-        if (!ingredients.length) {
-            throw new Error('Ingredientes indisponíveis.');
-        }
-
-        const settings = this.settingsService.getSettings();
-        const targetLyeConcentration = typeof settings.defaultWaterConcentration === 'number'
-            ? settings.defaultWaterConcentration
-            : 0;
-
-        const existingRecipe = replaceRecipeId
-            ? RecipeService.getInstance().getById(replaceRecipeId)
-            : null;
-        const feedbackCombined = this.combineFeedback(existingRecipe?.aiFeedback, feedback);
-        const userMessage = feedback?.trim();
-
-        const examplePairs = await this.buildExamplePairs(ingredients);
-        const currentRecipe = existingRecipe
-            ? this.mapRecipeToGeneratedExample(
-                existingRecipe,
-                ingredients,
-                this.calculateRecipe({ recipe: existingRecipe, ingredients }).results.waterAmount,
-                this.calculateRecipe({ recipe: existingRecipe, ingredients }).results.alkaliAmount
-            )
-            : undefined;
-
-        const prompt = new RecipePromptBuilder().buildRecipePrompt({
-            clientForm: questionnaire,
-            availableIngredients: ingredients,
-            examplePairs,
-            userFeedback: feedbackCombined,
-            targetLyeConcentration,
-            currentRecipe,
-            conversationHistory: existingRecipe?.aiConversation || []
-        });
-
-        const { validated, response } = await this.llmProvider.generateAndValidateRecipe(prompt);
-        const recipe = this.mapValidatedRecipeToRecipe(
-            validated,
-            clientId,
-            ingredients,
-            feedbackCombined,
-            targetLyeConcentration,
-            existingRecipe,
-            userMessage
-        );
-        recipe.aiLastPrompt = prompt;
-        recipe.aiLastResponse = response;
-        recipe.aiLastResponseAt = new Date().toISOString();
-
-        if (existingRecipe) {
-            recipe.id = existingRecipe.id;
-            recipe.code = existingRecipe.code;
-            recipe.date = existingRecipe.date;
-            recipe.notes = existingRecipe.notes;
-        }
+        const recipe = await this.generateAIRecipe({ client, questionnaire, feedback, existingRecipe });
         RecipeService.getInstance().save(recipe);
         return recipe;
     }
 
-    // Contract: generate a recipe draft via AI for calculator flow (without client form/questionnaire).
-    public async generateCalculatorRecipeFromAI(params: { message: string; currentRecipe?: Recipe | null; }): Promise<Recipe> {
-        const message = (params.message || '').trim();
-        const currentRecipe = params.currentRecipe || null;
+    public async generateCalculatorRecipeFromAI(params: { message: string; currentRecipe?: Recipe | null }): Promise<Recipe> {
+        const feedback = params.message.trim();
+        if (!feedback) throw new Error('Mensagem inválida para a IA.');
+        const existingRecipe = params.currentRecipe ?? null;
+        const client = existingRecipe?.clientId ? ClientService.getInstance().getById(existingRecipe.clientId) : undefined;
+        return this.generateAIRecipe({ client, feedback, existingRecipe });
+    }
 
-        if (!message) {
-            throw new Error('Mensagem inválida para a IA.');
-        }
-        if (!this.llmProvider.isConfigured()) {
-            throw new Error('IA não configurada.');
-        }
+    private async generateAIRecipe({ client, questionnaire, feedback, existingRecipe }: {
+        client: ReturnType<ClientService['getById']>;
+        questionnaire?: Partial<Questionnaire>;
+        feedback?: string;
+        existingRecipe: Recipe | null;
+    }): Promise<Recipe> {
+        if (!this.llmProvider.isConfigured()) throw new Error('IA não configurada.');
 
-        const ingredients = IngredientService.getInstance().getAll();
-        if (!ingredients.length) {
-            throw new Error('Ingredientes indisponíveis.');
-        }
-
+        const ingredientService = IngredientService.getInstance();
+        await ingredientService.loadInitialData();
+        const ingredients = ingredientService.getAll();
         const settings = this.settingsService.getSettings();
-        const targetLyeConcentration = typeof settings.defaultWaterConcentration === 'number'
-            ? settings.defaultWaterConcentration
-            : 0;
-
-        const hasCurrentIngredients = this.hasRecipeIngredients(currentRecipe);
-        const feedbackCombined = this.combineFeedback(currentRecipe?.aiFeedback, message);
-        const examplePairs = await this.buildExamplePairs(ingredients);
-        const currentRecipeContext = (() => {
-            if (!currentRecipe || !hasCurrentIngredients) return undefined;
-            const calc = this.calculateRecipe({ recipe: currentRecipe, ingredients });
-            return this.mapRecipeToGeneratedExample(
-                currentRecipe,
-                ingredients,
-                calc.results.waterAmount,
-                calc.results.alkaliAmount
-            );
-        })();
-
-        const prompt = new RecipePromptBuilder().buildRecipePrompt({
-            clientForm: this.buildCalculatorChatContext(currentRecipe, ingredients),
+        const userMessage = feedback?.trim();
+        const feedbackCombined = [existingRecipe?.aiFeedback?.trim(), userMessage].filter(Boolean).join('\n---\n');
+        const request = new RecipePromptBuilder().buildRecipePrompt({
+            client,
+            questionnaire,
             availableIngredients: ingredients,
-            examplePairs,
+            targetLyeConcentration: existingRecipe?.waterConcentration ?? settings.defaultWaterConcentration,
+            defaultSuperfat: settings.defaultSuperfat,
             userFeedback: feedbackCombined,
-            targetLyeConcentration,
-            currentRecipe: currentRecipeContext,
-            conversationHistory: currentRecipe?.aiConversation || []
+            currentRecipe: existingRecipe
         });
 
-        const { validated, response } = await this.llmProvider.generateAndValidateRecipe(prompt);
-        const recipe = this.mapValidatedRecipeToRecipe(
-            validated,
-            currentRecipe?.clientId || null,
-            ingredients,
-            feedbackCombined,
-            targetLyeConcentration,
-            currentRecipe,
-            message
-        );
-        recipe.aiLastPrompt = prompt;
-        recipe.aiLastResponse = response;
-        recipe.aiLastResponseAt = new Date().toISOString();
-
-        if (currentRecipe) {
-            recipe.id = currentRecipe.id;
-            recipe.code = currentRecipe.code;
-            recipe.date = currentRecipe.date;
-            recipe.clientId = currentRecipe.clientId;
-            recipe.notes = currentRecipe.notes;
+        const { validated, response } = await this.llmProvider.generateAndValidateRecipe(request);
+        const recipe = this.mapGeneratedRecipe(validated, request, existingRecipe, client?.id ?? null);
+        const calculation = this.calculateRecipe({ recipe, ingredients });
+        try {
+            GeneratedRecipeValidator.validateCalculation(calculation.results);
+        } catch (error) {
+            if (error instanceof LLMError) {
+                error.debug = { prompt: request.prompt, response, responseLabel: 'Receita rejeitada pela calculadora' };
+            }
+            throw error;
         }
 
-        return recipe;
-    }
-
-    private combineFeedback(existing: string | undefined, next: string | undefined): string {
-        const cleanedExisting = (existing || '').trim();
-        const cleanedNext = (next || '').trim();
-        if (!cleanedExisting && !cleanedNext) return '';
-        if (!cleanedExisting) return cleanedNext;
-        if (!cleanedNext) return cleanedExisting;
-        return `${cleanedExisting}\n---\n${cleanedNext}`;
-    }
-
-    private hasRecipeIngredients(recipe?: Recipe | null): boolean {
-        if (!recipe) return false;
-        const groups = [
-            recipe.fats,
-            recipe.liquids,
-            recipe.functionalAdditives,
-            recipe.lyeAdditives,
-            recipe.traceAdditives,
-            recipe.superfatOils,
-            recipe.essentialOils
-        ];
-
-        return groups.some(group => (group || []).some(item =>
-            !!item.ingredientId && Number(item.amount || 0) > 0
-        ));
-    }
-
-    private buildCalculatorChatContext(currentRecipe: Recipe | null, ingredients: Ingredient[]): object {
-        const ingredientById = new Map(ingredients.map(item => [item.id, item]));
-        const selected: Array<{
-            ingredientId: string;
-            name: string;
-            phase: string;
-            amount: number;
-            percentage: number;
-        }> = [];
-
-        const addItems = (items: RecipeIngredient[] | undefined, phase: string) => {
-            (items || []).forEach((item) => {
-                if (!item.ingredientId || Number(item.amount || 0) <= 0) return;
-                const known = ingredientById.get(item.ingredientId);
-                selected.push({
-                    ingredientId: item.ingredientId,
-                    name: known?.name || item.name || 'Ingrediente',
-                    phase,
-                    amount: item.amount,
-                    percentage: item.percentage || 0
-                });
-            });
-        };
-
-        if (currentRecipe) {
-            addItems(currentRecipe.fats, 'phase1_base_fatty');
-            addItems(currentRecipe.liquids, 'phase2_liquids');
-            addItems(currentRecipe.functionalAdditives, 'phase2_functional_additives');
-            addItems(currentRecipe.lyeAdditives, 'phase2_lye_additives');
-            addItems(currentRecipe.traceAdditives, 'phase3_trace_additives');
-            addItems(currentRecipe.superfatOils, 'phase3_superfat_oils');
-            addItems(currentRecipe.essentialOils, 'phase3_essential_oils');
-        }
-
+        const now = new Date().toISOString();
         return {
-            mode: 'calculator_chat',
-            client_sheet_provided: false,
-            questionnaire_provided: false,
-            current_formula_ingredients: selected,
-            guidance: 'Gerar receita seguindo as mesmas normas internas, sem depender de ficha de cliente ou questionário.'
+            ...calculation.normalizedRecipe,
+            aiRationale: validated.rationale,
+            aiFeedback: feedbackCombined,
+            aiConversation: [
+                ...(existingRecipe?.aiConversation || []),
+                ...(userMessage ? [{ role: 'user' as const, message: userMessage, timestamp: now }] : []),
+                { role: 'assistant', message: validated.assistant_message, timestamp: now }
+            ],
+            aiLastPrompt: request.prompt,
+            aiLastResponse: response,
+            aiLastResponseAt: now
         };
-    }
-
-    private async buildExamplePairs(ingredients: Ingredient[]): Promise<Array<{ questionnaire: object; recipe: object }>> {
-        const questionnaires = await QuestionnaireService.getQuestionnaires();
-        const recipes = RecipeService.getInstance().getAll();
-        const recipesByClient = new Map<string, Recipe[]>();
-
-        recipes.forEach((recipe) => {
-            if (!recipe.clientId) return;
-            if (!recipesByClient.has(recipe.clientId)) {
-                recipesByClient.set(recipe.clientId, []);
-            }
-            recipesByClient.get(recipe.clientId)!.push(recipe);
-        });
-
-        const pairs: Array<{ questionnaire: Questionnaire; recipe: Recipe }> = [];
-        questionnaires.forEach((q) => {
-            const clientId = q.clientId;
-            if (!clientId) return;
-            const clientRecipes = recipesByClient.get(clientId) || [];
-            if (!clientRecipes.length) return;
-            const latestRecipe = [...clientRecipes].sort((a, b) => {
-                const aTime = new Date(a.date || '').getTime();
-                const bTime = new Date(b.date || '').getTime();
-                return bTime - aTime;
-            })[0];
-            if (latestRecipe) {
-                pairs.push({ questionnaire: q, recipe: latestRecipe });
-            }
-        });
-
-        if (!pairs.length) return [];
-
-        for (let i = pairs.length - 1; i > 0; i -= 1) {
-            const j = Math.floor(Math.random() * (i + 1));
-            [pairs[i], pairs[j]] = [pairs[j], pairs[i]];
-        }
-        const buildKeys = (items: Array<{ questionnaire: Questionnaire; recipe: Recipe }>) =>
-            items.map(item => `${item.questionnaire.id}:${item.recipe.id}`);
-
-        let selected = pairs.slice(0, 2);
-        if (pairs.length > 2) {
-            const selectedKeys = buildKeys(selected).join('|');
-            const lastKeys = this.lastExamplePairKeys.join('|');
-            if (selectedKeys === lastKeys) {
-                selected = pairs.slice(1, 3);
-            }
-        }
-
-        this.lastExamplePairKeys = buildKeys(selected);
-
-        return selected.map((pair) => ({
-            questionnaire: pair.questionnaire,
-            recipe: this.mapRecipeToGeneratedExample(pair.recipe, ingredients)
-        }));
-    }
-
-    private mapRecipeToGeneratedExample(recipe: Recipe, ingredients: Ingredient[], waterAmount?: number, alkaliAmount?: number) {
-        const ingredientById = new Map(ingredients.map(item => [item.id, item]));
-        const totalFats = recipe.fats.reduce((sum, item) => sum + (item.amount || 0), 0) || 0;
-        const safeName = (name?: string) => {
-            const value = (name || '').trim();
-            if (!value) return 'Sabonete Suavizante Uso Diário';
-            if (value.startsWith('Sabonete ') || value.startsWith('Sabão ')) return value;
-            return `Sabonete ${value}`;
-        };
-
-        const mapBase = (item: RecipeIngredient) => ({
-            ingredientId: item.ingredientId,
-            name: item.name,
-            percentage: totalFats > 0 ? parseFloat(((item.amount / totalFats) * 100).toFixed(2)) : 0,
-            weight: item.amount,
-            function: 'base_oil'
-        });
-
-        const mapTrace = (item: RecipeIngredient, fn: string) => ({
-            ingredientId: item.ingredientId,
-            name: item.name,
-            percentage: 0,
-            weight: item.amount,
-            function: fn
-        });
-
-        const liquidSource = recipe.liquids[0] || ingredients.find((ing) => ing.kind === 'water');
-        const liquid = liquidSource ? {
-            ingredientId: liquidSource.ingredientId || liquidSource.id,
-            name: liquidSource.name,
-            percentage: 0,
-            weight: typeof waterAmount === 'number' ? parseFloat(waterAmount.toFixed(2)) : 0,
-            function: 'liquid'
-        } : {
-            ingredientId: 'water',
-            name: 'Água',
-            percentage: 0,
-            weight: typeof waterAmount === 'number' ? parseFloat(waterAmount.toFixed(2)) : 0,
-            function: 'liquid'
-        };
-
-        const essentialTotal = recipe.essentialOils.reduce((sum, item) => sum + (item.amount || 0), 0);
-        const essentialPct = totalFats > 0 ? parseFloat(((essentialTotal / totalFats) * 100).toFixed(2)) : 0;
-
-        const citricIngredient = recipe.lyeAdditives.find((item) => {
-            const ing = ingredientById.get(item.ingredientId);
-            return !!ing?.flags?.citricAcid;
-        });
-
-        return {
-            metadata: {
-                recipeName: safeName(recipe.name),
-                clientId: recipe.clientId || 'CLIENT_ID',
-                createdAt: this.toIsoDate(recipe.date),
-                source: 'ai'
-            },
-            phases: {
-                phase1_base_fatty: recipe.fats.map(mapBase),
-                phase2_lye: {
-                    liquid,
-                    lye_type: recipe.alkali || 'NaOH',
-                    naoh_calculated: typeof alkaliAmount === 'number' ? parseFloat(alkaliAmount.toFixed(2)) : 0,
-                    compensations_applied: citricIngredient ? ['citric_acid'] : []
-                },
-                phase2_functional_additives: recipe.functionalAdditives.map(item => mapTrace(item, 'functional_additive')),
-                phase2_lye_additives: recipe.lyeAdditives.map(item => mapTrace(item, 'lye_additive')),
-                phase3_trace: [
-                    ...recipe.traceAdditives.map(item => mapTrace(item, 'trace_additive')),
-                    ...recipe.superfatOils.map(item => mapTrace(item, 'superfat_oil')),
-                    ...recipe.essentialOils.map(item => mapTrace(item, 'essential_oil'))
-                ]
-            },
-            technical: {
-                superfat_initial: recipe.superfat || 0,
-                superfat_final: recipe.superfat || 0,
-                lye_concentration: recipe.waterConcentration || 0,
-                citric_acid: {
-                    used: !!citricIngredient,
-                    weight: citricIngredient?.amount || 0,
-                    naoh_adjustment: 0
-                },
-                essential_oils_total_percentage: essentialPct
-            },
-            curing: {
-                days: 30,
-                calculation_basis: 'média',
-                estimated_ready_date: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0]
-            },
-            technical_notes: ['Exemplo derivado de dados reais para referência de formato.'],
-            rationale: (recipe.aiRationale && recipe.aiRationale.length)
-                ? recipe.aiRationale
-                : ['Escolhas alinhadas com o perfil do questionário e ingredientes disponíveis.'],
-            assistant_message: 'Resposta de exemplo ao utilizador.'
-        };
-    }
-
-    private toIsoDate(dateStr?: string): string {
-        if (dateStr) {
-            const parsed = new Date(`${dateStr}T00:00:00`);
-            if (!Number.isNaN(parsed.getTime())) {
-                return parsed.toISOString();
-            }
-        }
-        return new Date().toISOString();
     }
 
     private onStateChanged(): void {
@@ -654,254 +355,50 @@ export class AppController {
         return true;
     }
 
-    private mapValidatedRecipeToRecipe(
-        validated: ValidatedRecipe,
-        clientId: string | null,
-        ingredients: Ingredient[],
-        feedback?: string,
-        targetLyeConcentration?: number,
-        existingRecipe?: Recipe | null,
-        userMessage?: string
+    private mapGeneratedRecipe(
+        generated: GeneratedRecipe,
+        request: RecipeRequest,
+        existing: Recipe | null,
+        clientId: string | null
     ): Recipe {
-        const normalizeText = (value: string) =>
-            (value || '')
-                .normalize('NFD')
-                .replace(/[\u0300-\u036f]/g, '')
-                .toLowerCase()
-                .replace(/\s+/g, ' ')
-                .trim();
-
-        const ingredientById = new Map<string, Ingredient[]>();
-        ingredients.forEach((item) => {
-            const id = (item.id || '').trim();
-            if (!id) return;
-            const existing = ingredientById.get(id) || [];
-            existing.push(item);
-            ingredientById.set(id, existing);
+        const now = new Date().toISOString();
+        const { catalog, targetOilsWeight, initialSuperfat, prompt } = request;
+        const toIngredient = (ingredientId: string, amount: number, percentage: number): RecipeIngredient => ({
+            id: IdService.create(),
+            ingredientId,
+            name: catalog.get(ingredientId)!.name,
+            amount,
+            percentage
         });
 
-        const mapMenuKeyFromFunction = (fn?: string): keyof Pick<Recipe, 'liquids' | 'functionalAdditives' | 'lyeAdditives' | 'traceAdditives' | 'superfatOils' | 'essentialOils'> | null => {
-            const token = normalizeText(fn || '');
-            if (!token) return null;
-            if (token.includes('essential')) return 'essentialOils';
-            if (token.includes('superfat')) return 'superfatOils';
-            if (token.includes('trace')) return 'traceAdditives';
-            if (token.includes('functional')) return 'functionalAdditives';
-            if (token.includes('lye') || token.includes('lixivia')) return 'lyeAdditives';
-            if (token.includes('liquid') || token.includes('water') || token.includes('agua')) return 'liquids';
-            return null;
-        };
-
-        const resolveIngredient = (item: GeneratedRecipeIngredient): Ingredient | undefined => {
-            const byId = ingredientById.get((item.ingredientId || '').trim()) || [];
-            if (byId.length === 1) {
-                return byId[0];
-            }
-
-            const normalizedName = normalizeText(item.name || '');
-            const fromName = normalizedName
-                ? ingredients.find((candidate) =>
-                    normalizeText(candidate.name || '') === normalizedName
-                    || normalizeText(candidate.inci || '') === normalizedName
-                )
-                : undefined;
-
-            if (fromName) return fromName;
-
-            if (byId.length > 1) {
-                const mappedByFunction = mapMenuKeyFromFunction(item.function);
-                if (mappedByFunction) {
-                    const byFunction = byId.find((candidate) => (candidate.menuKey || '') === mappedByFunction);
-                    if (byFunction) return byFunction;
-                }
-                return byId[0];
-            }
-
-            return undefined;
-        };
-        const now = new Date().toISOString();
-
-        const mapIngredient = (item: GeneratedRecipeIngredient, role?: RecipeIngredientRole): RecipeIngredient => {
-            const ingredient = resolveIngredient(item);
-            const resolvedRole = role ?? (ingredient?.kind === 'water' ? 'water' : 'other');
-            return {
-                id: IdService.create(),
-                ingredientId: ingredient?.id || item.ingredientId,
-                name: ingredient?.name || item.name,
-                amount: item.weight,
-                percentage: item.percentage,
-                role: resolvedRole
-            };
-        };
-
-        const fats = (validated.phases.phase1_base_fatty || []).map((item) => mapIngredient(item));
-        const liquid = validated.phases.phase2_lye?.liquid;
-        const liquids: RecipeIngredient[] = [];
-
-        const functionalAdditives: RecipeIngredient[] = [];
-        const lyeAdditives: RecipeIngredient[] = [];
-        const traceAdditives: RecipeIngredient[] = [];
-        const superfatOils: RecipeIngredient[] = [];
-        const essentialOils: RecipeIngredient[] = [];
-
-        if (liquid) {
-            const ingredient = resolveIngredient(liquid);
-            const menuKey = ingredient?.menuKey || '';
-            const functionMenuKey = mapMenuKeyFromFunction(liquid.function);
-            const kind = ingredient?.kind || '';
-            const mapped = mapIngredient(liquid);
-            const loweredName = (ingredient?.name || liquid.name || '').toLowerCase();
-            const isAlkaliName = loweredName.includes('naoh')
-                || loweredName.includes('koh')
-                || loweredName.includes('soda')
-                || loweredName.includes('potassa');
-
-            if (functionMenuKey === 'liquids' || kind === 'water' || menuKey === 'liquids' || menuKey === 'lyeLiquids') {
-                liquids.push(mapped);
-            } else if (functionMenuKey === 'functionalAdditives' || menuKey === 'functionalAdditives') {
-                functionalAdditives.push(mapped);
-            } else if ((functionMenuKey === 'lyeAdditives' || menuKey === 'lyeAdditives') && !isAlkaliName) {
-                lyeAdditives.push(mapped);
-            } else if (functionMenuKey === 'traceAdditives' || menuKey === 'traceAdditives') {
-                traceAdditives.push(mapped);
-            } else if (functionMenuKey === 'essentialOils' || menuKey === 'essentialOils') {
-                essentialOils.push(mapped);
-            } else if (functionMenuKey === 'superfatOils' || menuKey === 'superfatOils' || kind === 'oil') {
-                superfatOils.push(mapped);
-            }
-        }
-
-        const pushByMenuKey = (item: GeneratedRecipeIngredient) => {
-            const ingredient = resolveIngredient(item);
-            const menuKey = ingredient?.menuKey || '';
-            const functionMenuKey = mapMenuKeyFromFunction(item.function);
-            const mapped = mapIngredient(item);
-            const loweredName = (ingredient?.name || item.name || '').toLowerCase();
-            const isAlkaliName = loweredName.includes('naoh')
-                || loweredName.includes('koh')
-                || loweredName.includes('soda')
-                || loweredName.includes('potassa');
-
-            if (functionMenuKey === 'liquids' || ingredient?.kind === 'water' || menuKey === 'liquids' || menuKey === 'lyeLiquids') {
-                return;
-            }
-            if (menuKey === 'lyeAdditives' && isAlkaliName) {
-                return;
-            }
-
-            if (functionMenuKey) {
-                switch (functionMenuKey) {
-                    case 'essentialOils':
-                        essentialOils.push(mapped);
-                        return;
-                    case 'superfatOils':
-                        superfatOils.push(mapped);
-                        return;
-                    case 'traceAdditives':
-                        traceAdditives.push(mapped);
-                        return;
-                    case 'functionalAdditives':
-                        functionalAdditives.push(mapped);
-                        return;
-                    case 'lyeAdditives':
-                        if (!isAlkaliName) lyeAdditives.push(mapped);
-                        return;
-                    default:
-                        break;
-                }
-            }
-
-            switch (menuKey) {
-                case 'essentialOils':
-                    essentialOils.push(mapped);
-                    return;
-                case 'superfatOils':
-                    superfatOils.push(mapped);
-                    return;
-                case 'traceAdditives':
-                    traceAdditives.push(mapped);
-                    return;
-                case 'functionalAdditives':
-                    functionalAdditives.push(mapped);
-                    return;
-                case 'lyeAdditives':
-                    lyeAdditives.push(mapped);
-                    return;
-                case 'liquids':
-                    liquids.push(mapped);
-                    return;
-                default:
-                    break;
-            }
-
-            if (ingredient?.kind === 'oil') {
-                superfatOils.push(mapped);
-            } else {
-                traceAdditives.push(mapped);
-            }
-        };
-
-        (validated.phases.phase2_functional_additives || []).forEach(pushByMenuKey);
-        (validated.phases.phase2_lye_additives || []).forEach(pushByMenuKey);
-        (validated.phases.phase3_trace || []).forEach(pushByMenuKey);
-
-        if (validated.technical?.citric_acid?.used && validated.technical.citric_acid.weight > 0) {
-            const citric = ingredients.find(item => item.flags?.citricAcid);
-            if (citric) {
-                lyeAdditives.push({
-                    id: IdService.create(),
-                    ingredientId: citric.id,
-                    name: citric.name,
-                    amount: validated.technical.citric_acid.weight,
-                    percentage: 0,
-                    role: 'other'
-                });
-            }
-        }
-
-        const createdAt = validated.metadata?.createdAt || now;
-        const parsedDate = new Date(createdAt);
-        const date = Number.isNaN(parsedDate.getTime())
-            ? createdAt
-            : parsedDate.toISOString().split('T')[0];
-
-        const conversation = [...(existingRecipe?.aiConversation || [])];
-        const assistantMessage = (validated as any).assistant_message ? String((validated as any).assistant_message) : '';
-        if (userMessage) {
-            conversation.push({ role: 'user', message: userMessage, timestamp: now });
-        }
-        if (assistantMessage) {
-            conversation.push({ role: 'assistant', message: assistantMessage, timestamp: now });
-        }
-
         const recipe: Recipe = {
-            id: IdService.create(),
-            code: RecipeService.getInstance().getNextCode(),
-            date,
-            clientId: clientId || null,
-            name: validated.metadata?.recipeName || 'Receita IA',
-            notes: '',
-            alkali: validated.phases.phase2_lye.lye_type === 'KOH' ? 'KOH' : 'NaOH',
-            superfat: validated.technical?.superfat_initial ?? 0,
-            waterConcentration: typeof targetLyeConcentration === 'number'
-                ? targetLyeConcentration
-                : (validated.technical?.lye_concentration ?? 0),
-            fats,
-            liquids,
-            functionalAdditives,
-            lyeAdditives,
-            traceAdditives,
-            superfatOils,
-            essentialOils,
-            aiRationale: Array.isArray((validated as any).rationale) ? (validated as any).rationale : [],
-            aiFeedback: feedback ? feedback.trim() : '',
-            aiConversation: conversation
+            ...existing,
+            id: existing?.id ?? IdService.create(),
+            code: existing?.code ?? RecipeService.getInstance().getNextCode(),
+            date: existing?.date ?? now.split('T')[0],
+            createdAt: existing?.createdAt ?? now,
+            updatedAt: now,
+            clientId: existing?.clientId ?? clientId,
+            name: generated.recipeName.trim(),
+            notes: existing?.notes ?? '',
+            alkali: SOAP_LIMITS.alkali,
+            superfat: generated.superfatTarget ?? initialSuperfat,
+            waterConcentration: prompt.target_lye_concentration_percent,
+            fats: generated.baseOils.map(({ ingredientId, percentage }) =>
+                toIngredient(ingredientId, targetOilsWeight * percentage / 100, percentage)),
+            liquids: [{ ...toIngredient(generated.liquidId, 0, 0), role: 'water' }],
+            functionalAdditives: [],
+            lyeAdditives: [],
+            traceAdditives: [],
+            superfatOils: [],
+            essentialOils: []
         };
-
-        const extended = recipe as Recipe & { source?: 'ai'; createdAt?: string; updatedAt?: string };
-        extended.source = 'ai';
-        extended.createdAt = createdAt;
-        extended.updatedAt = now;
-        return recipe;
+        for (const { ingredientId, weight } of generated.additives || []) {
+            const menuKey = catalog.get(ingredientId)?.menuKey;
+            if (isAdditiveMenu(menuKey)) {
+                recipe[menuKey].push(toIngredient(ingredientId, weight, 100 * weight / targetOilsWeight));
+            }
+        }
+        return Object.assign(recipe, { source: 'ai' as const });
     }
 }
