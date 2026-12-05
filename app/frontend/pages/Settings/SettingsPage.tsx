@@ -40,7 +40,7 @@ interface SettingsState extends BasePageState {
     showLlmApiKey: boolean;
     llmModelManual: boolean;
     llmModelsLoading: boolean;
-    llmModelsError: string;
+    llmModelsStatus: { message: string; error: boolean } | null;
     syncBusy: boolean;
 }
 
@@ -116,7 +116,7 @@ export class SettingsPage extends BasePage<SettingsPageProps, SettingsState> {
             showLlmApiKey: false,
             llmModelManual: false,
             llmModelsLoading: false,
-            llmModelsError: '',
+            llmModelsStatus: null,
             syncBusy: false
         };
     }
@@ -170,9 +170,9 @@ export class SettingsPage extends BasePage<SettingsPageProps, SettingsState> {
             || this.state.syncEnabled !== (localStorage.getItem(SYNC_ENABLED_KEY) !== 'false'));
     }
 
-    private async handleRefreshModels() {
+    private async handleRefreshModels(showList = false) {
         const requestId = ++this.modelRequestId;
-        this.setState({ llmModelsLoading: true, llmModelsError: '' });
+        this.setState({ llmModelsLoading: true, llmModelsStatus: null });
         try {
             const draft = { ...this.state.settings };
             if (this.state.llmApiKeyTouched) {
@@ -182,20 +182,30 @@ export class SettingsPage extends BasePage<SettingsPageProps, SettingsState> {
             const models = await this.props.appController.getAvailableLLMModels(draft);
             const unique = Array.from(new Set(models));
             if (requestId !== this.modelRequestId) return;
-            this.setState(prev => requestId === this.modelRequestId ? {
-                llmModelsLoading: false,
-                llmModelsError: unique.length ? '' : 'O servidor não devolveu modelos.',
-                settings: {
-                    ...prev.settings,
-                    llmModels: unique,
-                    openaiModels: unique
-                }
-            } : null);
+            this.setState(prev => {
+                if (requestId !== this.modelRequestId) return null;
+                const previousModels = new Set(prev.settings.llmModels);
+                const sameCatalog = showList && unique.length === previousModels.size
+                    && unique.every(model => previousModels.has(model));
+                const countLabel = `${unique.length} ${unique.length === 1 ? 'modelo' : 'modelos'}`;
+                const message = unique.length
+                    ? `Consulta concluída. O servidor devolveu ${countLabel}.${sameCatalog ? ' A lista é a mesma.' : ''}`
+                    : 'O servidor não devolveu modelos.';
+                return {
+                    llmModelsLoading: false,
+                    llmModelManual: showList && unique.length > 0 ? false : prev.llmModelManual,
+                    llmModelsStatus: { message, error: false },
+                    settings: { ...prev.settings, llmModels: unique, openaiModels: unique }
+                };
+            });
         } catch (error) {
             if (requestId !== this.modelRequestId) return;
             this.setState(() => requestId === this.modelRequestId ? {
                 llmModelsLoading: false,
-                llmModelsError: error instanceof Error ? error.message : 'Não foi possível obter modelos.'
+                llmModelsStatus: {
+                    message: error instanceof Error ? error.message : 'Não foi possível obter modelos.',
+                    error: true
+                }
             } : null);
         }
     }
@@ -495,7 +505,7 @@ export class SettingsPage extends BasePage<SettingsPageProps, SettingsState> {
                 hasStoredLlmKey: sameRouter ? prev.hasStoredLlmKey : false,
                 llmModelManual: false,
                 llmModelsLoading: false,
-                llmModelsError: ''
+                llmModelsStatus: null
             };
         }, () => {
             if (isCodexRouter(this.state.settings)) void this.handleRefreshModels();
@@ -525,7 +535,7 @@ export class SettingsPage extends BasePage<SettingsPageProps, SettingsState> {
             isRestoringBackup,
             restoringBackupTimestamp
         } = this.state;
-        const { llmModelsLoading, llmModelsError } = this.state;
+        const { llmModelsLoading, llmModelsStatus } = this.state;
         const { llmModels } = settings;
         const aiConfigured = this.props.appController.hasAIConfigured();
         const apiKeyPlaceholder = this.state.hasStoredLlmKey && !this.state.llmApiKeyTouched
@@ -733,7 +743,7 @@ export class SettingsPage extends BasePage<SettingsPageProps, SettingsState> {
                                                 hasStoredLlmKey: false,
                                                 llmModelManual: false,
                                                 llmModelsLoading: false,
-                                                llmModelsError: ''
+                                                llmModelsStatus: null
                                             }));
                                         }}
                                         style={{ width: '100%', padding: '0.6rem', borderRadius: 'var(--radius-sm)', border: '1px solid #d1d5db' }}
@@ -764,9 +774,9 @@ export class SettingsPage extends BasePage<SettingsPageProps, SettingsState> {
                                                 llmApiKeyDraft: '',
                                                 llmApiKeyTouched: true,
                                                 hasStoredLlmKey: false,
-                                                    llmModelManual: false,
+                                                llmModelManual: false,
                                                 llmModelsLoading: false,
-                                                llmModelsError: ''
+                                                llmModelsStatus: null
                                             }));
                                         }}
                                         placeholder={DEFAULT_LLM_BASE_URL}
@@ -799,7 +809,7 @@ export class SettingsPage extends BasePage<SettingsPageProps, SettingsState> {
                                                     llmApiKeyDraft: apiKey,
                                                     llmApiKeyTouched: true,
                                                     llmModelsLoading: false,
-                                                    llmModelsError: ''
+                                                    llmModelsStatus: null
                                                 }));
                                             }}
                                             placeholder={apiKeyPlaceholder}
@@ -874,18 +884,24 @@ export class SettingsPage extends BasePage<SettingsPageProps, SettingsState> {
                                         )}
                                         <button
                                             className="btn btn-secondary btn-sm"
-                                            onClick={() => this.handleRefreshModels()}
+                                            type="button"
+                                            onClick={() => this.handleRefreshModels(true)}
                                             disabled={llmModelsLoading}
                                         >
                                             {llmModelsLoading ? 'A consultar...' : 'Consultar modelos'}
                                         </button>
                                     </div>
-                                    {llmModelsError && (
-                                        <p role="status" style={{ fontSize: '0.75rem', color: '#B91C1C', marginTop: '0.4rem' }}>
-                                            {llmModelsError}
-                                            {llmModels.length > 0 && ' A mostrar a última lista guardada ou consultada.'}
-                                        </p>
-                                    )}
+                                    <p
+                                        role="status"
+                                        style={{
+                                            fontSize: '0.75rem',
+                                            color: llmModelsStatus?.error ? '#B91C1C' : 'var(--color-text-secondary)',
+                                            margin: llmModelsStatus ? '0.4rem 0 0' : 0
+                                        }}
+                                    >
+                                        {llmModelsStatus?.message}
+                                        {llmModelsStatus?.error && llmModels.length > 0 && ' A mostrar a última lista guardada ou consultada.'}
+                                    </p>
                                 </div>
                             </div>
                         </div>
