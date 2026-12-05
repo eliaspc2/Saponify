@@ -72,8 +72,8 @@ try {
         contentType: 'application/json', body: JSON.stringify({ data: [{ id: 'modelo-local-teste' }] })
     }));
     await page.getByRole('button', { name: 'Consultar modelos' }).click();
-    await page.locator('#llm-model-options option[value="modelo-local-teste"]').waitFor({ state: 'attached' });
-    await page.getByRole('button', { name: 'Escolher da lista' }).click();
+    await page.getByText('Consulta concluída. O servidor devolveu 1 modelo.', { exact: true }).waitFor();
+    assert.equal(await page.locator('select#llm-model').inputValue(), 'modelo-personalizado');
     await page.getByLabel('Modelo').selectOption('modelo-local-teste');
     assert.equal(await page.getByLabel('Modelo').inputValue(), 'modelo-local-teste');
     await page.getByRole('button', { name: /Guardar/ }).first().click();
@@ -105,6 +105,11 @@ try {
     await page.route(routerModels, route => route.fulfill({ json: { data: models.map(id => ({ id })) } }));
     await page.getByRole('button', { name: 'Usar Codex Router local' }).click();
     await page.locator('select#llm-model').selectOption('modelo-atual');
+    const sameCatalogResponse = page.waitForResponse(routerModels);
+    await page.getByRole('button', { name: 'Consultar modelos' }).click();
+    await sameCatalogResponse;
+    await page.getByText('Consulta concluída. O servidor devolveu 2 modelos. A lista é a mesma.', { exact: true }).waitFor();
+    assert.equal(await page.locator('select#llm-model').inputValue(), 'modelo-atual');
     await page.getByRole('button', { name: 'Outro modelo…' }).click();
     await page.getByLabel('Modelo').fill('modelo-manual-exemplo');
     await page.getByRole('button', { name: 'Escolher da lista' }).click();
